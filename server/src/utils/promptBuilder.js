@@ -129,7 +129,7 @@ export const buildPrompt = ({ examTime, summaryType, focusTopic, extractedText }
     systemPrompt += '\n\n**LENGTH CONSTRAINT:** Keep total output under 300 words. Compress aggressively - every sentence must earn its place.';
   } else if (summaryType === 'balanced') {
     systemPrompt += '\n\n**LENGTH CONSTRAINT:** Aim for thorough but focused output. Cut anything redundant. No filler phrases.';
-  } else if (summaryType === 'detailed') {
+  } else if (summaryType === 'long') {
     systemPrompt += '\n\n**LENGTH CONSTRAINT:** Be comprehensive. Prioritise depth and completeness over brevity.';
   }
 

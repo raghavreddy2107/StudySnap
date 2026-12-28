@@ -37,6 +37,16 @@ model Summary {
   createdAt   DateTime      @default(now())
   status      SummaryStatus @default(PENDING)
   errorMsg    String?
+
+  idempotencyKey String?
+  requestHash    String?
+  extractedText  String?  @db.Text // lets any worker (re)build the job
+  geminiFileUri  String?           // set for scanned / diagram-heavy PDFs
+  runId          Int      @default(0) // fencing token: one per processing run
+  updatedAt      DateTime @default(now()) @updatedAt
+
+  @@unique([userId, idempotencyKey])
+  @@index([status, updatedAt])
 }
 
 model RefreshToken {

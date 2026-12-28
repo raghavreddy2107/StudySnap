@@ -1,24 +1,31 @@
-// src/queues/summarizeQueue.js
 import { Queue } from 'bullmq';
-import { getRedisClient } from '../utils/redis.js';
+import { createIsolatedRedisClient } from '../utils/redis.js';
 
-const connection = getRedisClient();
-
+// Producer connection fails fast; workers keep maxRetriesPerRequest: null.
 export const summarizeQueue = new Queue('summarize', {
-  connection,
+  connection: createIsolatedRedisClient({ maxRetriesPerRequest: 1 }),
   defaultJobOptions: {
-    // Do not auto-retry failed jobs; user can explicitly create a fresh summary.
-    // increase attempts to 3 if you want to allow retries for transient errors like network issues or rate limits.
-    attempts: 1,
+    attempts: 4, // waits of about 5s, 10s, 20s
+    backoff: { type: 'exponential', delay: 5000, jitter: 0.5 },
     removeOnComplete: { count: 100 },
-    // Remove failed jobs immediately so stale/old failed jobs don't linger.
-    removeOnFail: true,
+    removeOnFail: { age: 24 * 3600 }, // kept so the reconciler can see it
   },
 });
+summarizeQueue.on('error', (e) => console.error('[Queue]', e.message));
 
-export const enqueueSummarizeJob = async (payload) => {
-  const job = await summarizeQueue.add('summarize-pdf', payload, {
-    jobId: payload.summaryId,
-  });
-  return job;
+export const withTimeout = (promise, ms = 3000) => {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Redis timeout')), ms); }),
+  ]).finally(() => clearTimeout(timer));
 };
+
+const PRIORITY = { '1hour': 1, tomorrow: 2 };
+
+// jobId = summaryId, so adding the same summary twice is a no-op.
+export const enqueueSummarizeJob = ({ id, examTime }) =>
+  withTimeout(
+    summarizeQueue.add('summarize-pdf', { summaryId: id },
+      { jobId: id, priority: PRIORITY[examTime] ?? 3 })
+  );

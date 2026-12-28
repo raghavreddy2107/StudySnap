@@ -28,19 +28,20 @@ router.get('/summaries', verifyJWT, async (req, res) => {
   }
 });
 
-// GET /api/summary/:id — single summary
+// Never return internal columns (extracted text, file URI, idempotency data).
+const PUBLIC_FIELDS = {
+  id: true, fileName: true, examTime: true, summaryType: true, focusTopic: true,
+  summaryText: true, status: true, errorMsg: true, createdAt: true,
+};
+
+// Ownership is part of the query; a foreign id looks the same as a missing one (404).
 router.get('/summary/:id', verifyJWT, async (req, res) => {
   try {
-    const summary = await prisma.summary.findUnique({ where: { id: req.params.id } });
-
-    if (!summary) {
-      return res.status(404).json({ error: 'Summary not found', code: 'NOT_FOUND' });
-    }
-
-    if (summary.userId !== req.user.id) {
-      return res.status(403).json({ error: 'Forbidden', code: 'FORBIDDEN' });
-    }
-
+    const summary = await prisma.summary.findFirst({
+      where: { id: req.params.id, userId: req.user.id },
+      select: PUBLIC_FIELDS,
+    });
+    if (!summary) return res.status(404).json({ error: 'Summary not found', code: 'NOT_FOUND' });
     res.json(summary);
   } catch (err) {
     console.error('[Summary GET]', err);
@@ -48,20 +49,12 @@ router.get('/summary/:id', verifyJWT, async (req, res) => {
   }
 });
 
-// DELETE /api/summary/:id
 router.delete('/summary/:id', verifyJWT, async (req, res) => {
   try {
-    const summary = await prisma.summary.findUnique({ where: { id: req.params.id } });
-
-    if (!summary) {
-      return res.status(404).json({ error: 'Summary not found', code: 'NOT_FOUND' });
-    }
-
-    if (summary.userId !== req.user.id) {
-      return res.status(403).json({ error: 'Forbidden', code: 'FORBIDDEN' });
-    }
-
-    await prisma.summary.delete({ where: { id: req.params.id } });
+    const { count } = await prisma.summary.deleteMany({
+      where: { id: req.params.id, userId: req.user.id },
+    });
+    if (!count) return res.status(404).json({ error: 'Summary not found', code: 'NOT_FOUND' });
     res.json({ message: 'Summary deleted' });
   } catch (err) {
     console.error('[Summary DELETE]', err);

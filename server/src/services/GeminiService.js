@@ -1,104 +1,62 @@
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenAI } from '@google/genai';
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const IDLE_MS = 60_000;      // no chunk for this long = hung
+const TOTAL_MS = 5 * 60_000; // hard cap per attempt
 
-// Only model that works — retry if overloaded
-const MODEL = 'gemini-2.5-flash';
-const MAX_RETRIES = 3;
-const RETRY_DELAY = 10000; // wait 10 seconds between retries
-const STREAM_PARSE_ERROR_TEXT = 'failed to parse stream';
-const DISABLE_STREAM = String(process.env.GEMINI_DISABLE_STREAM || '').toLowerCase() === 'true';
+const fail = (message, extra) => Object.assign(new Error(message), extra);
 
-function getErrorMessage(err) {
-  if (!err) return '';
-  if (typeof err.message === 'string') return err.message;
-  return String(err);
+export async function uploadPdf(path) {
+  const file = await ai.files.upload({
+    file: path,
+    config: { mimeType: 'application/pdf', abortSignal: AbortSignal.timeout(60_000) },
+  });
+  return file.uri; // Gemini deletes uploaded files after 48 hours
 }
 
-function shouldRetry(err) {
-  const msg = getErrorMessage(err).toLowerCase();
-  return msg.includes('503') || msg.includes('overloaded') || msg.includes('timeout');
-}
-
-function shouldFallbackToNonStream(err) {
-  const msg = getErrorMessage(err).toLowerCase();
-  return msg.includes(STREAM_PARSE_ERROR_TEXT);
-}
-
-export const streamSummary = async (prompt, onChunk) => {
-  const systemText = typeof prompt === 'object' && prompt ? (prompt.system || '') : '';
-  const userText = typeof prompt === 'object' && prompt ? (prompt.user || '') : String(prompt || '');
-  const fullPromptText = [systemText, userText].filter(Boolean).join('\n\n');
-
-  let maxOutputTokens =20000;
-  if (
-    fullPromptText.includes('Keep total output under 300 words') ||
-    fullPromptText.includes('ONLY the most critical key terms')
-  ) {
-    maxOutputTokens = 20000;
-  }
-
-  const request = {
-    contents: [{ role: 'user', parts: [{ text: fullPromptText }] }],
-    generationConfig: {
-      temperature: 0.3,
-      maxOutputTokens,
-    },
+// No retries here: BullMQ is the single retry layer.
+export async function streamSummary({ system, user, fileUri }, onChunk) {
+  const controller = new AbortController();
+  const total = setTimeout(() => controller.abort(), TOTAL_MS);
+  let idle;
+  const arm = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => controller.abort(), IDLE_MS);
   };
 
-  let attempt = 0;
+  try {
+    arm();
+    const parts = [{ text: user }];
+    if (fileUri) {
+      parts.unshift({ fileData: { fileUri, mimeType: 'application/pdf' } });
+      parts.push({ text: 'The study material is the attached PDF. Read its scanned text, diagrams and images too.' });
+    }
+    const stream = await ai.models.generateContentStream({
+      model: MODEL,
+      contents: [{ role: 'user', parts }],
+      config: { systemInstruction: system, maxOutputTokens: 20000, abortSignal: controller.signal },
+    });
 
-  while (attempt < MAX_RETRIES) {
-    try {
-      attempt++;
-      console.log(`[AI] Attempt ${attempt}/${MAX_RETRIES} with ${MODEL}`);
-
-      const model = genAI.getGenerativeModel({ model: MODEL });
-      let finalText = '';
-
-      if (DISABLE_STREAM) {
-        const nonStreamResult = await model.generateContent(request);
-        finalText = nonStreamResult?.response?.text?.() || '';
-        if (finalText) {
-          await onChunk(finalText);
-        }
-      } else {
-        try {
-          const result = await model.generateContentStream(request);
-          for await (const chunk of result.stream) {
-            const chunkText = chunk?.text?.() || '';
-            if (!chunkText) continue;
-            finalText += chunkText;
-            await onChunk(chunkText);
-          }
-        } catch (streamErr) {
-          if (!shouldFallbackToNonStream(streamErr)) {
-            throw streamErr;
-          }
-
-          console.warn('[AI] Stream parse failed, falling back to non-stream response');
-          const nonStreamResult = await model.generateContent(request);
-          finalText = nonStreamResult?.response?.text?.() || '';
-          if (finalText) {
-            await onChunk(finalText);
-          }
-        }
-      }
-
-      console.log(`[AI] Success on attempt ${attempt}`);
-
-      return finalText;
-
-    } catch (err) {
-      const errMsg = getErrorMessage(err);
-      console.log(`[AI] Attempt ${attempt} failed: ${errMsg.slice(0, 80)}`);
-
-      if (attempt < MAX_RETRIES && shouldRetry(err)) {
-        console.log(`[AI] Waiting 10s before retry...`);
-        await new Promise(resolve => setTimeout(resolve, RETRY_DELAY));
-      } else {
-        throw err; // not a 503 or max retries reached
+    let text = '';
+    let finish;
+    for await (const chunk of stream) {
+      arm();
+      finish = chunk.candidates?.[0]?.finishReason ?? finish;
+      if (chunk.text) {
+        text += chunk.text;
+        await onChunk(chunk.text);
       }
     }
+    if (!finish) throw fail('Gemini stream ended early', { status: 502 });
+    if (!['STOP', 'MAX_TOKENS'].includes(finish)) throw fail(`Gemini stopped: ${finish}`, { permanent: true });
+    if (!text.trim()) throw fail('Gemini returned no text', { status: 502 });
+    return text;
+  } catch (err) {
+    if (controller.signal.aborted) throw fail('Gemini timeout', { status: 504 });
+    throw err;
+  } finally {
+    clearTimeout(idle);
+    clearTimeout(total);
   }
-};
+}

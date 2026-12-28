@@ -5,11 +5,12 @@ let redisClient = null;
 let pubClient = null;
 let subClient = null;
 
-const createRedisClient = () => {
+const createRedisClient = (overrides = {}) => {
   const client = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
     lazyConnect: true,
+    ...overrides,
   });
 
   client.on('error', (err) => console.error('[Redis] Error:', err.message));
@@ -17,7 +18,7 @@ const createRedisClient = () => {
   return client;
 };
 
-export const createIsolatedRedisClient = () => createRedisClient();
+export const createIsolatedRedisClient = (overrides) => createRedisClient(overrides);
 
 export const getRedisClient = () => {
   if (!redisClient) redisClient = createRedisClient();
