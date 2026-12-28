@@ -34,6 +34,9 @@ async function processJob(job) {
     throw e;
   }
   const run = row.runId;
+  const started = Date.now();
+  const attempt = `${job.attemptsMade + 1}/${job.opts.attempts}`;
+  console.log(`[Worker] START summary=${summaryId} user=${row.userId} file="${row.fileName}" attempt=${attempt} run=${run}`);
 
   if (run > MAX_RUNS) {
     await markFailed(summaryId, 'This PDF repeatedly failed to process.', run);
@@ -50,6 +53,7 @@ async function processJob(job) {
         throw Object.assign(new Error('No study material saved'), { permanent: true });
       }
       const prompt = buildPrompt({ ...row, extractedText: row.extractedText || '' });
+      console.log(`[AI] Calling ${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'} for summary=${summaryId}`);
       text = await streamSummary(
         { ...prompt, fileUri: row.geminiFileUri },
         (chunk) => { void emit(summaryId, { type: 'chunk', run, text: chunk }); }
@@ -61,9 +65,10 @@ async function processJob(job) {
       where: { id: summaryId, runId: run, status: 'PROCESSING' },
       data: { summaryText: text, status: 'DONE', errorMsg: null, extractedText: null },
     });
-    if (saved.count) await emit(summaryId, { type: 'done', run }); // else: a newer run owns it
+    if (saved.count) await emit(summaryId, { type: 'done', run });
+    console.log(`[Worker] ${saved.count ? 'DONE' : 'SKIPPED (not saved)'} summary=${summaryId} chars=${text.length} time=${((Date.now() - started) / 1000).toFixed(1)}s`); // else: a newer run owns it
   } catch (err) {
-    console.error(`[Worker] ${summaryId} run ${run}:`, err.message);
+    console.error(`[Worker] ERROR summary=${summaryId} user=${row.userId} attempt=${attempt} run=${run}: ${err.message}`);
     const { permanent, message } = classify(err);
     if (permanent || job.attemptsMade + 1 >= job.opts.attempts) {
       await markFailed(summaryId, message, run);
