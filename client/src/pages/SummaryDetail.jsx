@@ -5,12 +5,15 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import api from '../api/axiosInstance.js';
 import toast from 'react-hot-toast';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 
 const EXAM_LABELS = {
-  '1hour': '🚨 1 Hour',
-  tomorrow: '⏰ Tomorrow',
-  '3to5days': '📚 3–5 Days',
-  '1weekplus': '🎓 1 Week+',
+  '1hour': ' 1 Hour',
+  tomorrow: 'Tomorrow',
+  '3to5days': ' 3–5 Days',
+  '1weekplus': ' 1 Week+',
 };
 
 const STATUS_STYLES = {
@@ -164,7 +167,7 @@ export default function SummaryDetail() {
       {/* Summary content */}
       {summary.status === 'DONE' && summary.summaryText ? (
         <div className="bg-card-bg border border-border rounded-2xl p-6 sm:p-8 prose-studysnap">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{summary.summaryText}</ReactMarkdown>
+          <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>{summary.summaryText}</ReactMarkdown>
         </div>
       ) : summary.status === 'FAILED' ? (
         <div className="bg-red-50 border border-red-200 rounded-2xl p-6 text-red-700 font-body">

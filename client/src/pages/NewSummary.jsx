@@ -6,6 +6,9 @@ import remarkGfm from 'remark-gfm';
 import api from '../api/axiosInstance.js';
 import { useSSEStream } from '../hooks/useSSEStream.js';
 import toast from 'react-hot-toast';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 
 const STEPS = ['Upload', 'Configure', 'Summary'];
 
@@ -394,7 +397,9 @@ export default function NewSummary() {
           >
             {streamedText ? (
               <>
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{streamedText}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+                  {streamedText}
+                </ReactMarkdown>
                 {isStreaming && (
                   <span className="inline-block w-0.5 h-4 bg-accent animate-blink ml-0.5 align-middle" />
                 )}
