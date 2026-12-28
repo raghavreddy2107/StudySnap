@@ -1,248 +1,168 @@
 // src/routes/summarize.js
 import express from 'express';
 import fs from 'fs';
+import crypto from 'crypto';
 import verifyJWT from '../middleware/verifyJWT.js';
 import upload from '../middleware/upload.js';
 import { extractTextFromPDF } from '../services/pdfService.js';
-import { enqueueSummarizeJob } from '../queues/summarizeQueue.js';
+import { uploadPdf } from '../services/GeminiService.js';
+import { summarizeQueue, enqueueSummarizeJob, withTimeout } from '../queues/summarizeQueue.js';
 import { createIsolatedRedisClient } from '../utils/redis.js';
+import { eventsKey } from '../utils/events.js';
 import prisma from '../utils/prisma.js';
 
 const router = express.Router();
-
 const DAILY_LIMIT = 10;
-const SSE_IDLE_TIMEOUT_MS = Number(process.env.SSE_IDLE_TIMEOUT_MS || 20 * 60 * 1000);
-const SSE_HEARTBEAT_MS = 15000;
+const MAX_QUEUE_DEPTH = Number(process.env.MAX_QUEUE_DEPTH || 200);
 
-// POST /api/summarize — upload + enqueue
+const findByKey = (userId, idempotencyKey) =>
+  prisma.summary.findUnique({ where: { userId_idempotencyKey: { userId, idempotencyKey } } });
+
+// Same key again: return the original summary instead of creating another.
+async function replay(res, row, requestHash) {
+  if (row.requestHash !== requestHash) {
+    return res.status(422).json({ error: 'Idempotency key reused for a different request', code: 'KEY_REUSED' });
+  }
+  if (row.status === 'PENDING') await enqueueSummarizeJob(row).catch(() => {});
+  return res.status(202).json({ summaryId: row.id, duplicate: true });
+}
+
 router.post('/summarize', verifyJWT, upload.single('pdf'), async (req, res) => {
   const userId = req.user.id;
   const file = req.file;
+  if (!file) return res.status(400).json({ error: 'PDF file is required', code: 'NO_FILE' });
 
-  if (!file) {
-    return res.status(400).json({ error: 'PDF file is required', code: 'NO_FILE' });
-  }
-
-  const { examTime, summaryType, focusTopic } = req.body;
-
-  if (!examTime || !summaryType) {
-    fs.unlinkSync(file.path);
-    return res.status(400).json({ error: 'examTime and summaryType are required', code: 'MISSING_FIELDS' });
-  }
-
+  const key = req.get('Idempotency-Key') || crypto.randomUUID();
+  let requestHash;
   try {
-    // Check daily rate limit
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const { examTime, summaryType, focusTopic, includeDiagrams } = req.body;
+    if (!examTime || !summaryType) {
+      return res.status(400).json({ error: 'examTime and summaryType are required', code: 'MISSING_FIELDS' });
+    }
+    requestHash = crypto.createHash('sha256')
+      .update(await fs.promises.readFile(file.path))
+      .update(JSON.stringify([examTime, summaryType, focusTopic || null, includeDiagrams === 'true']))
+      .digest('hex');
+
+    const existing = await findByKey(userId, key);
+    if (existing) return await replay(res, existing, requestHash);
+
+    // Backpressure. If Redis is down, accept anyway: the reconciler will enqueue.
+    const counts = await withTimeout(summarizeQueue.getJobCounts('waiting', 'prioritized', 'delayed'), 1000)
+      .catch(() => ({}));
+    if (Object.values(counts).reduce((a, b) => a + b, 0) >= MAX_QUEUE_DEPTH) {
+      res.set('Retry-After', '60');
+      return res.status(503).json({ error: 'We are very busy. Please retry in a minute.', code: 'QUEUE_FULL' });
+    }
+
+    const { text, truncated, needsVision } = await extractTextFromPDF(file.path);
+    const geminiFileUri = needsVision || includeDiagrams === 'true' ? await uploadPdf(file.path) : null;
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    let dailyCount = user.dailyRequestCount;
-    const lastDate = user.lastRequestDate;
-
-    if (!lastDate || new Date(lastDate) < today) {
-      dailyCount = 0;
-    }
-
-    if (dailyCount >= DAILY_LIMIT) {
-      fs.unlinkSync(file.path);
-      return res.status(429).json({
-        error: 'Daily limit reached. Resets at midnight.',
-        code: 'DAILY_LIMIT_REACHED',
+    const summary = await prisma.$transaction(async (tx) => {
+      await tx.user.updateMany({
+        where: { id: userId, OR: [{ lastRequestDate: null }, { lastRequestDate: { lt: today } }] },
+        data: { dailyRequestCount: 0 },
       });
-    }
-
-    // Extract text from PDF (synchronous, fast)
-    const { text: extractedText, truncated } = await extractTextFromPDF(file.path);
-
-    if (!extractedText.trim()) {
-      fs.unlinkSync(file.path);
-      return res.status(422).json({ error: 'Could not extract text from PDF', code: 'EMPTY_PDF' });
-    }
-
-    // Create Summary record
-    const summary = await prisma.summary.create({
-      data: {
-        userId,
-        fileName: file.originalname,
-        examTime,
-        summaryType,
-        focusTopic: focusTopic || null,
-        status: 'PENDING',
-      },
+      // Atomic check-and-increment: parallel requests can't pass the limit.
+      const reserved = await tx.user.updateMany({
+        where: { id: userId, dailyRequestCount: { lt: DAILY_LIMIT } },
+        data: { dailyRequestCount: { increment: 1 }, lastRequestDate: new Date() },
+      });
+      if (!reserved.count) throw Object.assign(new Error('limit'), { code: 'DAILY_LIMIT' });
+      return tx.summary.create({
+        data: {
+          userId, examTime, summaryType, requestHash, geminiFileUri,
+          idempotencyKey: key,
+          fileName: file.originalname,
+          focusTopic: focusTopic || null,
+          extractedText: geminiFileUri ? null : text,
+        },
+      });
     });
 
-    // Update user daily count
-    await prisma.user.update({
-      where: { id: userId },
-      data: {
-        dailyRequestCount: dailyCount + 1,
-        lastRequestDate: new Date(),
-      },
-    });
+    // The row is committed. A Redis failure here is repaired by the reconciler.
+    await enqueueSummarizeJob(summary).catch((e) => console.error('[Enqueue deferred]', e.message));
 
-    // Enqueue job
-    await enqueueSummarizeJob({
+    return res.status(202).json({
       summaryId: summary.id,
-      extractedText,
-      examTime,
-      summaryType,
-      focusTopic: focusTopic || null,
-      userId,
-    });
-
-    // Delete temp file
-    fs.unlinkSync(file.path);
-
-    res.status(202).json({
-      summaryId: summary.id,
-      truncated,
+      truncated: truncated && !geminiFileUri,
       message: 'Summary queued successfully',
     });
   } catch (err) {
-    if (file && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+    // A concurrent duplicate may have won the race (the transaction rolled back).
+    const winner = requestHash && (await findByKey(userId, key).catch(() => null));
+    if (winner) return replay(res, winner, requestHash);
+    if (err.code === 'DAILY_LIMIT') {
+      return res.status(429).json({ error: 'Daily limit reached. Resets at midnight.', code: 'DAILY_LIMIT_REACHED' });
+    }
     console.error('[Summarize]', err);
-    res.status(500).json({ error: 'Failed to process request', code: 'SERVER_ERROR' });
+    return res.status(500).json({ error: 'Failed to process request', code: 'SERVER_ERROR' });
+  } finally {
+    await fs.promises.unlink(file.path).catch(() => {});
   }
 });
 
-// GET /api/summary/:summaryId/stream — SSE streaming
-// EventSource cannot send custom headers so accept token from query param too
-const verifyJWTOrQuery = (req, res, next) => {
-  if (!req.headers.authorization && req.query.token) {
-    req.headers.authorization = 'Bearer ' + req.query.token;
-  }
-  return verifyJWT(req, res, next);
-};
-
-router.get('/summary/:summaryId/stream', verifyJWTOrQuery, async (req, res) => {
+// GET /api/summary/:summaryId/stream (token in the Authorization header only)
+router.get('/summary/:summaryId/stream', verifyJWT, async (req, res) => {
   const { summaryId } = req.params;
-  const userId = req.user.id;
+  const where = { id: summaryId, userId: req.user.id }; // ownership is part of the query
+  let redis;
+  let closed = false;
+  res.on('close', () => { closed = true; redis?.disconnect(); });
+
+  const send = (event, id) =>
+    res.write(`${id ? `id: ${id}\n` : ''}data: ${JSON.stringify(event)}\n\n`);
+
+  // DONE always carries the full saved text, which replaces whatever the client has.
+  const sendIfFinished = async (id) => {
+    const s = await prisma.summary.findFirst({ where });
+    if (!s) send({ type: 'error', message: 'Summary not found' });
+    else if (s.status === 'DONE') send({ type: 'done', run: s.runId, text: s.summaryText }, id);
+    else if (s.status === 'FAILED') send({ type: 'error', run: s.runId, message: s.errorMsg }, id);
+    else return false;
+    return true;
+  };
 
   try {
-    const summary = await prisma.summary.findUnique({ where: { id: summaryId } });
-
-    if (!summary) {
+    if (!(await prisma.summary.findFirst({ where, select: { id: true } }))) {
       return res.status(404).json({ error: 'Summary not found', code: 'NOT_FOUND' });
     }
-
-    if (summary.userId !== userId) {
-      return res.status(403).json({ error: 'Forbidden', code: 'FORBIDDEN' });
-    }
-
-    // If already done, send full text immediately
-    if (summary.status === 'DONE') {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.write(`data: ${JSON.stringify({ chunk: summary.summaryText })}\n\n`);
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-      return res.end();
-    }
-
-    if (summary.status === 'FAILED') {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.write(`data: ${JSON.stringify({ error: summary.errorMsg || 'Summary failed' })}\n\n`);
-      return res.end();
-    }
-
-    // Set up SSE
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
+    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
+    if (await sendIfFinished()) return res.end();
 
-    // Subscribe to Redis pub/sub
-    const subscriber = createIsolatedRedisClient();
-    await subscriber.connect();
-    const channel = `summary:${summaryId}`;
-    let onMessage = null;
+    const lastId = req.get('Last-Event-ID');
+    let cursor = /^\d+-\d+$/.test(lastId || '') ? lastId : '0-0';
+    redis = createIsolatedRedisClient();
+    await redis.connect();
 
-    let closed = false;
-    let timeout;
-    let heartbeat;
-
-    const resetIdleTimeout = () => {
-      clearTimeout(timeout);
-      timeout = setTimeout(() => {
-        if (!closed) {
-          // Gracefully close idle connections and let client polling continue.
-          cleanup();
-          res.end();
-        }
-      }, SSE_IDLE_TIMEOUT_MS);
-    };
-
-    const cleanup = () => {
-      if (!closed) {
-        closed = true;
-        clearTimeout(timeout);
-        clearInterval(heartbeat);
-        subscriber.unsubscribe(channel).catch(() => {});
-        if (onMessage) subscriber.off('message', onMessage);
-        subscriber.quit().catch(() => {});
-      }
-    };
-
-    req.on('close', cleanup);
-
-    // ioredis delivers pub/sub messages via the `message` event.
-    onMessage = (receivedChannel, message) => {
-      if (closed) return;
-      if (receivedChannel !== channel) return;
-      try {
-        const data = JSON.parse(message);
-        if (!data || typeof data !== 'object') {
-          return;
-        }
-        res.write(`data: ${JSON.stringify(data)}\n\n`);
-        resetIdleTimeout();
-
-        if (data.done || data.error) {
-          cleanup();
-          res.end();
-        }
-      } catch (e) {
-        console.error('[SSE parse error]', e);
-      }
-    };
-
-    subscriber.on('message', onMessage);
-    await subscriber.subscribe(channel);
-
-    // Race-condition guard:
-    // if the worker marked DONE/FAILED between the initial status check and the
-    // moment this subscription became active, Redis pub/sub may not replay that
-    // event. Re-read DB state once and flush terminal state immediately.
-    const latest = await prisma.summary.findUnique({ where: { id: summaryId } });
-    if (!closed && latest?.status === 'DONE') {
-      res.write(`data: ${JSON.stringify({ chunk: latest.summaryText || '' })}\n\n`);
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-      cleanup();
-      return res.end();
-    }
-
-    if (!closed && latest?.status === 'FAILED') {
-      res.write(`data: ${JSON.stringify({ error: latest.errorMsg || 'Summary failed' })}\n\n`);
-      cleanup();
-      return res.end();
-    }
-
-    // Keep the connection alive through proxies/browser idle limits.
-    heartbeat = setInterval(() => {
-      if (!closed) {
+    while (!closed) {
+      const reply = await redis.xread('COUNT', 100, 'BLOCK', 15000, 'STREAMS', eventsKey(summaryId), cursor);
+      if (!reply) {
         res.write(': ping\n\n');
+        if (await sendIfFinished()) break;
+        continue;
       }
-    }, SSE_HEARTBEAT_MS);
-
-    resetIdleTimeout();
-  } catch (err) {
-    console.error('[SSE Stream]', err);
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'Stream error', code: 'SERVER_ERROR' });
+      for (const [id, fields] of reply[0][1]) {
+        cursor = id;
+        const event = JSON.parse(fields[1]);
+        if (event.type === 'done' || event.type === 'error') {
+          if (await sendIfFinished(id)) return res.end();
+        } else {
+          send(event, id);
+        }
+      }
     }
+    res.end();
+  } catch (err) {
+    if (!closed) console.error('[SSE Stream]', err.message);
+    if (!res.headersSent) res.status(500).json({ error: 'Stream error', code: 'SERVER_ERROR' });
+    else res.end(); // the client reconnects from its last event id
+  } finally {
+    redis?.disconnect();
   }
 });
 

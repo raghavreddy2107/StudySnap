@@ -35,6 +35,9 @@ export default function NewSummary() {
   const [uiProgress, setUiProgress] = useState(8);
   const [streamPhaseIndex, setStreamPhaseIndex] = useState(0);
   const fileInputRef = useRef(null);
+  const [includeDiagrams, setIncludeDiagrams] = useState(false);
+  const idempotencyKeyRef = useRef(null);
+  const inFlightRef = useRef(false);
   const summaryContainerRef = useRef(null);
 
   const { streamedText, isStreaming, isDone, error, startStream, reset } = useSSEStream();
@@ -56,9 +59,16 @@ export default function NewSummary() {
     if (f) setFile(f);
   };
 
+  // A new intent (different file or options) gets a new key; a retry reuses it.
+  useEffect(() => {
+    idempotencyKeyRef.current = null;
+  }, [file, examTime, summaryType, focusTopic, includeDiagrams]);
+
   // ---- Submit ----
   const handleSubmit = async () => {
-    if (!file) return;
+    if (!file || inFlightRef.current) return; // blocks a double click before re-render
+    inFlightRef.current = true;
+    idempotencyKeyRef.current ??= crypto.randomUUID();
     setSubmitting(true);
 
     const formData = new FormData();
@@ -66,10 +76,14 @@ export default function NewSummary() {
     formData.append('examTime', examTime);
     formData.append('summaryType', summaryType);
     if (focusTopic.trim()) formData.append('focusTopic', focusTopic.trim());
+    formData.append('includeDiagrams', String(includeDiagrams));
 
     try {
       const { data } = await api.post('/summarize', formData, {
-        headers: { 'Content-Type': 'multipart/form-data' },
+        headers: {
+          'Content-Type': 'multipart/form-data',
+          'Idempotency-Key': idempotencyKeyRef.current,
+        },
       });
       setSummaryId(data.summaryId);
       setStep(2);
@@ -81,6 +95,7 @@ export default function NewSummary() {
       const msg = err.response?.data?.error || 'Upload failed';
       toast.error(msg);
     } finally {
+      inFlightRef.current = false;
       setSubmitting(false);
     }
   };
@@ -313,6 +328,10 @@ export default function NewSummary() {
             />
           </div>
 
+          <label className="flex items-center gap-2 mb-4 text-sm text-muted">
+            <input type="checkbox" checked={includeDiagrams} onChange={(e) => setIncludeDiagrams(e.target.checked)} />
+            Include diagrams and images (slower)
+          </label>
           <button
             onClick={handleSubmit}
             disabled={submitting}

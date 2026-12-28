@@ -13,6 +13,7 @@ import summariesRoutes from './routes/summaries.js';
 import userRoutes from './routes/user.js';
 import './services/passportStrategy.js';
 import keepalive from './utils/keepalive.js';
+import { startReconciler } from './workers/reconciler.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -58,7 +59,12 @@ app.listen(PORT, () => {
 keepalive();
 
 // Decouple this worker from the main server process to avoid blocking the event loop and to allow for better scalability. The worker can handle CPU-intensive tasks like summarization without affecting the responsiveness of the main server.
-import './workers/summarizeWorker.js';
-console.log('[Worker] Started inside main server');
+startReconciler();
+
+// Set RUN_WORKER=false when a separate worker service is deployed.
+if (process.env.RUN_WORKER !== 'false') {
+  await import('./workers/summarizeWorker.js');
+  console.log('[Worker] Started inside main server');
+}
 
 export default app;
