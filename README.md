@@ -1,6 +1,6 @@
 # StudySnap 📚⚡
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-studysnap--sage.vercel.app-brightgreen?style=for-the-badge&logo=vercel)](https://studysnap-sage.vercel.app/)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-studysnap--sage.vercel.app-brightgreen?style=for-the-badge&logo=vercel)](https://study-snap-taupe.vercel.app)
 
 An AI-powered PDF study summarizer for students. Upload any PDF, tell it when your exam is, and get a tailored summary streamed in real time with resilient fallback if live events are missed.
 
